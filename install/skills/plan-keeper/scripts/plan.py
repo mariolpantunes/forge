@@ -5,7 +5,7 @@
 # ///
 """Manage PLAN.md files: find the plan of a task, add entries, check size, compact safely, prune.
 
-Usage: plan.py find|init|add|check|archive|verify|replace|prune [options]  (--help per command)
+Usage: plan.py find|init|add|check|archive|verify|replace|prune|spec|issues [options]  (--help per command)
 Env (tests): PLAN_KEEPER_HOME = the home folder, PLAN_KEEPER_PLANS = the home plans folder.
 """
 import argparse
@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
+from lib import housekeeping, records
+
 CAP_TOKENS = 8000  # compact above this
 TARGET_TOKENS = 4000  # compact down to this
 BYTES_PER_TOKEN = 3.3  # measured 3.3-3.6 on real plans
@@ -28,6 +30,8 @@ ENTRY_LINES = 3
 ENTRY_BYTES = 400
 LEDGER_LINES = 40
 ARCHIVE_DAYS = 30  # safety copies and archived concepts expire
+KEEP_COPIES = 3  # newest safety copies kept per plan
+LISTED_NOTES = 10  # unlinked notes printed by check
 IDLE_DAYS = 14  # a home concept untouched this long, with no Next items, is archived
 SECTIONS = ["Done", "Current", "Next", "Aborted", "Key knowledge"]
 STOP = set(
@@ -78,7 +82,9 @@ def sha(path: Path) -> str:
 @contextmanager
 def locked(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_name(path.name + ".lock"), "a") as f:
+    locks = home_dir() / ".agents" / ".locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with open(housekeeping.lock_file(locks, path), "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -344,6 +350,58 @@ def cmd_add(a) -> int:
     return 0
 
 
+def record_plan(a) -> Path:
+    plan = resolve_plan(a.plan)
+    if plan.resolve().is_relative_to(plans_dir()) and not plan.exists():
+        sys.exit('error: that home plan does not exist; create it with `plan.py init --desc "<one line>"`')
+    for n in ensure_plan(plan, None):
+        print(n)
+    if plan.parent.name == ".agents":  # the whole folder stays ignored, also for plans created by hand
+        gi = ensure_gitignore(plan.parent.parent)
+        if gi:
+            print(f"added .agents/ to {gi} (mention it in the report)")
+    return plan
+
+
+def cmd_spec(a) -> int:
+    """Record the spec as confirmed by the user: check its format, then store its hash in the plan link."""
+    plan = resolve_plan(a.plan)
+    if plan.resolve().is_relative_to(plans_dir()):
+        sys.exit("error: a home plan has no spec: specs belong to projects")
+    spec = plan.parent / records.NAMES["Spec"]
+    if not spec.is_file():
+        sys.exit(f"error: {short(spec)} does not exist; write it after the user agreed to its wording")
+    text = spec.read_text()
+    errs = records.entry_errors(text, "S", records.SPEC_FIELDS)
+    if not re.search(r"^## S-\d+ ", text, re.MULTILINE):
+        errs.append("a spec needs at least one rule")
+    if errs:
+        print("refused, not confirmed:")
+        for e in errs:
+            print(f"  error: {e}")
+        return 1
+    record_plan(a)
+    line = f"Spec: `{spec.name}` confirmed {date.today().isoformat()} sha {records.sha(spec)} (read before changing anything)"
+    with locked(plan):
+        atomic_write(plan, records.with_link(plan.read_text(), "Spec", line))
+    print(f"confirmed {short(spec)}")
+    return 0
+
+
+def cmd_issues(a) -> int:
+    """Link ISSUES.md from the plan, creating the empty file when missing."""
+    plan = record_plan(a)
+    issues = plan.parent / records.NAMES["Issues"]
+    with locked(plan):
+        if not issues.exists():
+            project = plan.parent.parent.name if plan.parent.name == ".agents" else plan_goal(plan) or "home concept"
+            atomic_write(issues, records.issues_skeleton(project))
+            print(f"created {short(issues)}")
+        atomic_write(plan, records.with_link(plan.read_text(), "Issues", f"Issues: `{issues.name}`"))
+    print(f"linked {short(issues)}")
+    return 0
+
+
 def cmd_init(a) -> int:
     if a.plan:
         plan = resolve_plan(a.plan)
@@ -383,6 +441,7 @@ def cmd_check(a) -> int:
         router = plans_dir() / "PLAN.md"
         plans = [router] + [expand(r["path"]) for r in parse_rows(router.read_text())
                             if r["section"] == "Current"] if router.exists() else []
+    failed = False
     for p in plans:
         if not p.exists():
             print(f"{short(p)}: missing")
@@ -401,7 +460,22 @@ def cmd_check(a) -> int:
         gone = expire(p)
         if gone:
             print(f"  expired {gone} archived copies older than {ARCHIVE_DAYS} days")
-    return 0
+        extra = housekeeping.trim_copies(p.parent / "plan-archive", KEEP_COPIES)
+        if extra:
+            print(f"  removed {extra} archived copies beyond the newest {KEEP_COPIES}")
+        if housekeeping.drop_legacy_lock(p):
+            print("  removed the unused lock file of an older version")
+        if p.resolve() != (plans_dir() / "PLAN.md").resolve():
+            errs = records.problems(p, text, p.resolve().is_relative_to(plans_dir()))
+            for e in errs:
+                print(f"  error: {e}")
+            failed = failed or bool(errs)
+            unlinked = housekeeping.unlinked_notes(p.parent)
+            if unlinked:
+                print(f"  unlinked notes: {len(unlinked)} (link them, or delete only after the user agrees)")
+                for name in unlinked[:LISTED_NOTES]:
+                    print(f"    {name}")
+    return 1 if failed else 0
 
 
 def cmd_archive(a) -> int:
@@ -410,8 +484,14 @@ def cmd_archive(a) -> int:
         sys.exit(f"error: {short(plan)} does not exist")
     arch = plan.parent / "plan-archive"
     arch.mkdir(exist_ok=True)
-    dest = arch / f"PLAN-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
-    shutil.copy2(plan, dest)
+    copies = sorted(arch.glob("PLAN-*.md"))
+    if copies and sha(copies[-1]) == sha(plan):  # a retry must not push older versions out
+        dest = copies[-1]
+        os.utime(dest)
+    else:
+        dest = arch / f"PLAN-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.md"
+        shutil.copyfile(plan, dest)  # a fresh time stamp: the copy expires from now, not from the plan's last edit
+        housekeeping.trim_copies(arch, KEEP_COPIES)
     print(f"archive: {short(dest)}")
     print(f"hash: {sha(plan)}")
     print("next: write the compact plan to a scratch file, then `plan.py verify` and `plan.py replace`")
@@ -444,7 +524,7 @@ def cmd_verify(a) -> int:
     notes = plan.parent / "notes"  # what moved to notes/ is kept, not lost
     haystack = new + "\n".join(f.read_text() for f in notes.glob("*.md")) if notes.is_dir() else new
     missing = [s for s in sorted(kept_spans(old)) if s not in haystack]
-    probs = hard_problems(new)
+    probs = hard_problems(new) + records.lost_links(old, new)
     t = tokens(len(new.encode()))
     ledger_n = sum(1 for h, ls in split_blocks(new) for e in section_entries(ls)
                    if h and "tried" in h.lower())
@@ -467,7 +547,7 @@ def cmd_verify(a) -> int:
 def cmd_replace(a) -> int:
     plan = resolve_plan(a.plan)
     new = Path(a.new).read_text()
-    probs = hard_problems(new)
+    probs = hard_problems(new) + records.lost_links(plan.read_text(), new)
     if probs:
         print("refused: " + "; ".join(probs))
         return 1
@@ -568,6 +648,10 @@ def merge_rows(src: dict, dst: dict, apply: bool) -> None:
         for item in list(sdir.iterdir()):
             if item.name not in ("PLAN.md", "PLAN.md.lock", "plan-archive"):
                 move_into(item, ddir, sdir.name)
+        if (ddir / "ISSUES.md").is_file():  # it may have come from the source folder
+            with locked(ddir / "PLAN.md"):
+                text = (ddir / "PLAN.md").read_text()
+                atomic_write(ddir / "PLAN.md", records.with_link(text, "Issues", "Issues: `ISSUES.md`"))
         to_archive(sdir, sdir.name + "-merged")
     dst["tail"] = f"touched: {max(src['touched'] or '', dst['touched'] or '')}"
 
@@ -600,6 +684,12 @@ def cmd_prune(a) -> int:
         for r in list(inside):  # merge duplicates automatically, larger plan is the target
             for o in list(inside):
                 if o is not r and o in inside and r in inside and same_concept(r, o):
+                    folders = [expand(x["path"]).parent for x in (r, o)]
+                    if all(records.has_records(d) for d in folders):  # rules could conflict, IDs would collide
+                        note = " and ".join(sorted(d.name for d in folders))
+                        if f"not merged {note}: both have a spec or issues" not in log:
+                            log.append(f"not merged {note}: both have a spec or issues")
+                        continue
                     big, small = sorted((r, o), key=lambda x: -expand(x["path"]).stat().st_size)
                     merge_rows(small, big, apply)
                     rows.remove(small)
@@ -610,7 +700,7 @@ def cmd_prune(a) -> int:
             age = (today - date.fromisoformat(r["touched"])).days if r["touched"] else 0
             nxt = [e for h, ls in split_blocks(p.read_text()) if h and norm_section(h[3:]) == "Next"
                    for e in section_entries(ls)]
-            if age > IDLE_DAYS and not nxt:
+            if age > IDLE_DAYS and not nxt and not records.protected(p.parent):
                 name = p.parent.name
                 if apply:
                     dest = to_archive(p.parent, name)
@@ -620,7 +710,7 @@ def cmd_prune(a) -> int:
         arch = base / ".archive"
         if arch.is_dir():  # expire archived folders
             for d in arch.iterdir():
-                if time.time() - d.stat().st_mtime > ARCHIVE_DAYS * 86400:
+                if time.time() - d.stat().st_mtime > ARCHIVE_DAYS * 86400 and not records.protected(d):
                     if apply:
                         shutil.rmtree(d) if d.is_dir() else d.unlink()
                     log.append(f"expired {d.name}")
@@ -661,11 +751,18 @@ def main() -> int:
     p.add_argument("--plan")
     p.add_argument("--new", required=True)
     p.add_argument("--expect", required=True, help="hash printed by archive")
+    s = sub.add_parser("spec", help="confirm: record SPEC.md after the user agreed to its wording")
+    s.add_argument("action", choices=["confirm"])
+    s.add_argument("--plan")
+    q = sub.add_parser("issues", help="link: create ISSUES.md if missing and link it from the plan")
+    q.add_argument("action", choices=["link"])
+    q.add_argument("--plan")
     u = sub.add_parser("prune", help="home plans: adopt, merge duplicates, archive idle, expire")
     u.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     return {"find": cmd_find, "init": cmd_init, "add": cmd_add, "check": cmd_check, "archive": cmd_archive,
-            "verify": cmd_verify, "replace": cmd_replace, "prune": cmd_prune}[a.cmd](a)
+            "verify": cmd_verify, "replace": cmd_replace, "prune": cmd_prune,
+            "spec": cmd_spec, "issues": cmd_issues}[a.cmd](a)
 
 
 if __name__ == "__main__":

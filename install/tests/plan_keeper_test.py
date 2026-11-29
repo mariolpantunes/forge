@@ -1,4 +1,5 @@
 """Tests for plan-keeper plan.py in a throwaway HOME. Usage: python3 -m unittest plan_keeper_test.py"""
+import fcntl
 import os
 import subprocess
 import sys
@@ -189,6 +190,219 @@ class Compact(Base):
         self.assertFalse(f.exists())
 
 
+SPEC = ("# SPEC: demo\nNext id: S-2\n\n## S-1 Raw data is read only\n- Rule: code MUST NOT write into data/raw\n"
+        "- Why: results must be reproducible\n- Check: `touch {marker}`\n- Confirmed: 2026-01-02\n")
+ISSUE = ("\n## I-1 Loader drops a row\n- Type: bug\n- Status: open\n- Opened: 2026-01-02\n"
+         "- Problem: the last row is lost\n- Next: add a failing test\n")
+
+
+class Housekeeping(Base):
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "p"
+        self.proj.mkdir()
+        self.dir = self.proj / ".agents"
+        self.plan = self.dir / "PLAN.md"
+        self.run_plan("add", "Done", "started", cwd=self.proj)
+        self.locks = self.home / ".agents" / ".locks"
+
+    def copies(self):
+        return sorted((self.dir / "plan-archive").glob("PLAN-*.md"))
+
+    def test_no_lock_file_beside_plans(self):
+        self.new_concept("sort the seed catalogue by family")
+        self.assertEqual(list(self.home.rglob("PLAN.md.lock")), [])
+        self.assertTrue(list(self.locks.glob("*-PLAN.md.lock")))
+
+    def test_aliases_of_a_plan_share_one_lock(self):
+        self.run_plan("add", "--plan", str(self.proj), "Done", "links the project in the router")
+        before = set(self.locks.iterdir())
+        alias = self.home / "alias"
+        alias.symlink_to(self.proj)
+        self.run_plan("add", "--plan", str(alias), "Done", "through a symlink")
+        upper = self.home / "P"
+        if upper.exists():  # case-insensitive disk
+            self.run_plan("add", "--plan", str(upper), "Done", "through another spelling")
+        self.assertEqual({f.name for f in self.locks.iterdir()} - {f.name for f in before}, set())
+
+    def test_add_waits_for_the_central_lock(self):
+        lock = self.locks / f"{self.dir.stat().st_dev}-{self.dir.stat().st_ino}-PLAN.md.lock"
+        self.assertTrue(lock.is_file())
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, str(SCRIPT), "add", "Done", "waited"], cwd=self.proj,
+                                 env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.wait(timeout=1)
+            self.assertNotIn("waited", self.plan.read_text())
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertIn("waited", self.plan.read_text())
+
+    def test_check_removes_only_an_idle_empty_legacy_lock(self):
+        old = self.dir / "PLAN.md.lock"
+        old.write_text("")
+        with open(old, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.run_plan("check", cwd=self.proj)
+            self.assertTrue(old.exists(), "held by another process")
+        self.assertIn("unused lock file", self.run_plan("check", cwd=self.proj))
+        self.assertFalse(old.exists())
+        old.write_text("something\n")
+        self.run_plan("check", cwd=self.proj)
+        self.assertTrue(old.exists(), "not empty")
+
+    def test_only_the_newest_three_copies_stay(self):
+        for i in range(5):
+            self.run_plan("add", "Done", f"step {i}", cwd=self.proj)
+            self.run_plan("archive", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 3)
+        self.assertIn("step 4", self.copies()[-1].read_text())
+        self.assertIn("step 2", self.copies()[0].read_text())
+
+    def test_retry_on_unchanged_plan_reuses_the_copy(self):
+        for _ in range(4):
+            self.run_plan("archive", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 1)
+
+    def test_check_trims_copies_left_by_older_versions(self):
+        arch = self.dir / "plan-archive"
+        arch.mkdir()
+        for i in range(6):
+            (arch / f"PLAN-2026010{i}-000000.md").write_text(str(i))
+        self.assertIn("removed 3 archived copies", self.run_plan("check", cwd=self.proj))
+        self.assertEqual([f.read_text() for f in self.copies()], ["3", "4", "5"])
+
+    def test_copy_of_a_long_idle_plan_does_not_expire_at_once(self):
+        old = time.time() - 40 * 86400
+        os.utime(self.plan, (old, old))
+        self.run_plan("archive", cwd=self.proj)
+        self.run_plan("check", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 1)
+
+    def test_unlinked_notes_are_listed_and_kept(self):
+        notes = self.dir / "notes"
+        self.run_plan("add", "Done", "a long finding\n" + "detail\n" * 5, cwd=self.proj)  # linked by the script
+        for name, text in (("topic.md", "see more.md\n"), ("more.md", "x\n"), ("tried.md", "see `notes/old.md`\n"),
+                           ("old.md", "x\n"), ("orphan.md", "see island.md\n"), ("island.md", "x\n"),
+                           ("a.md", "x\n")):
+            (notes / name).write_text(text)
+        self.run_plan("add", "Key", "details in notes/topic.md and notes/data.md", cwd=self.proj)
+        out = self.run_plan("check", cwd=self.proj)
+        self.assertIn("unlinked notes: 3", out)
+        listed = {ln.strip() for ln in out.splitlines() if ln.startswith("    notes/")}
+        self.assertEqual(listed, {"notes/a.md", "notes/island.md", "notes/orphan.md"})
+        self.assertEqual(len(list(notes.iterdir())), 8)
+
+
+class Records(Base):
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "p"
+        (self.proj / ".git").mkdir(parents=True)
+        self.dir = self.proj / ".agents"
+        self.plan = self.dir / "PLAN.md"
+        self.run_plan("add", "Done", "started", cwd=self.proj)
+        self.marker = self.home / "ran"
+        self.spec = SPEC.format(marker=self.marker)
+
+    def check(self, code=0):
+        return self.run_plan("check", cwd=self.proj, code=code)
+
+    def confirm(self, text=None, code=0):
+        (self.dir / "SPEC.md").write_text(text or self.spec)
+        return self.run_plan("spec", "confirm", cwd=self.proj, code=code)
+
+    def link_issues(self, entries=""):
+        self.run_plan("issues", "link", cwd=self.proj)
+        f = self.dir / "ISSUES.md"
+        if entries:
+            f.write_text(f.read_text().replace("I-1", "I-2") + entries)
+        return f
+
+    def test_plain_project_needs_neither_file(self):
+        self.check()
+        self.assertFalse((self.dir / "SPEC.md").exists())
+        self.assertFalse((self.dir / "ISSUES.md").exists())
+
+    def test_confirm_links_above_sections_and_never_runs_check_lines(self):
+        self.confirm()
+        self.confirm()
+        self.check()
+        head = self.plan.read_text().split("## Done")[0]
+        self.assertEqual(head.count("Spec: `SPEC.md` confirmed"), 1)
+        self.assertFalse(self.marker.exists())
+
+    def test_edit_after_confirmation_fails_check_until_confirmed_again(self):
+        self.confirm()
+        (self.dir / "SPEC.md").write_text(self.spec.replace("MUST NOT", "MUST"))
+        self.assertIn("differs from the confirmed version", self.check(code=1))
+        self.run_plan("spec", "confirm", cwd=self.proj)
+        self.check()
+
+    def test_confirm_refuses_bad_format(self):
+        for bad in (self.spec.replace("MUST NOT", "should not"), self.spec.replace("Next id: S-2", "Next id: S-1"),
+                    self.spec.replace("- Why: results must be reproducible\n", ""), "# SPEC: demo\nNext id: S-1\n",
+                    self.spec + "\n## Notes\nfree text\n"):
+            with self.subTest(bad=bad[-60:]):
+                self.confirm(bad, code=1)
+                self.assertNotIn("Spec:", self.plan.read_text())
+
+    def test_unlinked_or_missing_file_fails_check(self):
+        (self.dir / "ISSUES.md").write_text("# ISSUES: demo\nNext id: I-1\n")
+        self.assertIn("has no `Issues:` link", self.check(code=1))
+        self.link_issues()
+        self.check()
+        (self.dir / "ISSUES.md").unlink()
+        self.assertIn("missing file", self.check(code=1))
+
+    def test_link_must_stay_beside_the_plan(self):
+        (self.proj / "SPEC.md").write_text(self.spec)
+        self.plan.write_text(self.plan.read_text().replace("## Done", "Spec: `../SPEC.md`\n\n## Done", 1))
+        self.assertIn("beside the plan", self.check(code=1))
+
+    def test_issue_format(self):
+        f = self.link_issues(ISSUE)
+        self.check()
+        good = f.read_text()
+        for old, new in (("Type: bug", "Type: wish"), ("Status: open", "Status: closed"),
+                         ("- Next: add a failing test\n", ""), ("Next id: I-2", "Next id: I-1")):
+            with self.subTest(new=new):
+                f.write_text(good.replace(old, new))
+                self.check(code=1)
+        f.write_text(good + ISSUE)
+        self.assertIn("used twice", self.check(code=1))
+
+    def test_commands_keep_agents_folder_ignored(self):
+        gi = self.proj / ".gitignore"
+        for cmd in (("issues", "link"), ("spec", "confirm")):
+            gi.write_text("venv/\n")
+            (self.dir / "SPEC.md").write_text(self.spec)
+            self.run_plan(*cmd, cwd=self.proj)
+            self.assertEqual(gi.read_text(), "venv/\n.agents/\n")
+
+    def test_home_concept_has_issues_but_no_spec(self):
+        plan = self.new_concept("home chores for the lab machines")
+        folder = Path(plan.replace("~", str(self.home))).parent
+        self.run_plan("issues", "link", "--plan", plan)
+        (folder / "SPEC.md").write_text(self.spec)
+        self.assertIn("belong to projects", self.run_plan("spec", "confirm", "--plan", plan, code=1))
+        self.assertIn("belong to projects", self.run_plan("check", "--plan", plan, code=1))
+
+    def test_compaction_cannot_drop_or_change_links(self):
+        self.confirm()
+        self.link_issues()
+        out = self.run_plan("archive", cwd=self.proj)
+        h = next(ln.split(": ")[1] for ln in out.splitlines() if ln.startswith("hash:"))
+        good = self.plan.read_text()
+        draft = self.proj / "draft.md"
+        for bad in (good.replace("Issues: `ISSUES.md`\n", ""), good.replace(" sha ", " sha 0")):
+            draft.write_text(bad)
+            self.assertIn("link line dropped or changed", self.run_plan("verify", "--new", str(draft), cwd=self.proj, code=1))
+            self.run_plan("replace", "--new", str(draft), "--expect", h, cwd=self.proj, code=1)
+        draft.write_text(good)
+        self.run_plan("replace", "--new", str(draft), "--expect", h, cwd=self.proj)
+
+
 class Prune(Base):
     def make(self, name, title, nxt=False, age=0):
         d = self.plans / name
@@ -225,6 +439,46 @@ class Prune(Base):
         self.assertIn("expired", out)
         self.assertFalse(list((self.plans / ".archive").iterdir()))
         self.assertNotIn("old stuff", (self.plans / "PLAN.md").read_text())
+
+    def test_open_issues_and_specs_block_archive_and_expiry(self):
+        entry = "# ISSUES: x\nNext id: I-2\n" + ISSUE
+        self.make("aaaa1111", "tune the kiln firing schedule", age=20)
+        (self.plans / "aaaa1111" / "ISSUES.md").write_text(entry)
+        self.make("bbbb2222", "catalogue the herbarium sheets", age=20)
+        (self.plans / "bbbb2222" / "SPEC.md").write_text("rules\n")
+        self.make("cccc3333", "repair the greenhouse sensors", age=20)
+        (self.plans / "cccc3333" / "ISSUES.md").write_text("# ISSUES: x\nNext id: I-2\n")
+        old = time.time() - 40 * 86400
+        for name, file, text in (("kept-issue", "ISSUES.md", entry), ("kept-spec", "SPEC.md", "rules\n"),
+                                 ("gone", "other.txt", "x")):
+            d = self.plans / ".archive" / name
+            d.mkdir(parents=True)
+            (d / file).write_text(text)
+            os.utime(d, (old, old))
+        self.run_plan("prune")
+        self.assertTrue((self.plans / "aaaa1111" / "ISSUES.md").exists())
+        self.assertTrue((self.plans / "bbbb2222" / "SPEC.md").exists())
+        self.assertFalse((self.plans / "cccc3333").exists(), "no open issue left: archived as before")
+        left = {d.name for d in (self.plans / ".archive").iterdir()}
+        self.assertTrue({"kept-issue", "kept-spec"} <= left)
+        self.assertNotIn("gone", left)
+
+    def test_merge_skips_two_with_records_and_carries_one_issues_link(self):
+        title = "grade the compiler course lab reports"
+        self.make("aaaa1111", title)
+        self.make("bbbb2222", title)
+        for name in ("aaaa1111", "bbbb2222"):
+            (self.plans / name / "ISSUES.md").write_text(f"# ISSUES: {name}\nNext id: I-1\n")
+            (self.plans / name / "extra.txt").unlink()
+        self.assertIn("not merged", self.run_plan("prune"))
+        self.assertTrue((self.plans / "aaaa1111").exists() and (self.plans / "bbbb2222").exists())
+        (self.plans / "bbbb2222" / "ISSUES.md").unlink()
+        (self.plans / "bbbb2222" / "PLAN.md").write_text(
+            (self.plans / "bbbb2222" / "PLAN.md").read_text() + "- " + "padding " * 50 + "\n")
+        self.assertIn("merged aaaa1111 into bbbb2222", self.run_plan("prune"))
+        kept = self.plans / "bbbb2222"
+        self.assertIn("ISSUES: aaaa1111", (kept / "ISSUES.md").read_text())
+        self.assertIn("Issues: `ISSUES.md`", (kept / "PLAN.md").read_text().split("## Done")[0])
 
     def test_dry_run_changes_nothing(self):
         self.make("2026-10-01-privacy-paper", "paper on privacy of smart meters")
