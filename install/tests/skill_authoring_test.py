@@ -1,4 +1,4 @@
-"""Tests for skill-authoring/scripts/skill.py (find, put, check, merge) in a temp skills root.
+"""Tests for skill-authoring/scripts/skill.py (find, put, rm, check, merge) in a temp skills root.
 
 Run: python3 -m unittest install/tests/skill_authoring_test.py
 """
@@ -72,6 +72,82 @@ class SkillPy(unittest.TestCase):
             p.communicate(f"content {i}\n")
         for i in range(6):
             self.assertEqual((self.root / f"pdf-notes/references/r{i}.md").read_text(), f"content {i}\n")
+
+    def mode_ok(self, rel):
+        return bool((self.root / "pdf-notes" / rel).stat().st_mode & 0o111)
+
+    def test_put_new_script_is_executable(self):
+        rc, out = self.sp("put", "pdf-notes", "scripts/z.sh", stdin="#!/usr/bin/env bash\nset -euo pipefail\n")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.mode_ok("scripts/z.sh"))
+
+    def test_put_takes_exec_bit_from_source_only_when_set(self):
+        src = Path(self.tmp.name) / "tool"
+        src.write_text("data\n")
+        self.sp("put", "pdf-notes", "templates/plain", "--from", str(src))
+        self.assertFalse(self.mode_ok("templates/plain"))
+        src.chmod(0o755)
+        self.sp("put", "pdf-notes", "templates/tool", "--from", str(src))
+        self.assertTrue(self.mode_ok("templates/tool"))
+
+    def test_merge_keeps_copied_scripts_executable(self):
+        d = sk(self.root, "pdf-summary", "Summarise PDF files. Use when a PDF needs a summary.", {"scripts/y.py": "print(2)\n"})
+        (d / "scripts/y.py").chmod(0o755)
+        self.sp("merge", "pdf-notes", "pdf-summary", "--apply")
+        self.assertTrue(self.mode_ok("scripts/y.py"))
+
+    def sha(self):
+        return self.sp("show", "pdf-notes")[1].split("tree-sha: ")[1].split()[0]
+
+    def test_rm_deletes_file_and_empty_folder(self):
+        self.sp("put", "pdf-notes", "templates/old.txt", stdin="old\n")
+        rc, out = self.sp("rm", "pdf-notes", "templates/old.txt", "--base", self.sha())
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((self.root / "pdf-notes/templates").exists())
+        self.assertIn(f"tree-sha: {self.sha()}", out)
+
+    def test_rm_refuses_stale_base(self):
+        self.sp("put", "pdf-notes", "references/a.md", stdin="detail\n")
+        rc, out = self.sp("rm", "pdf-notes", "references/a.md", "--base", "deadbeef")
+        self.assertEqual(rc, 3, out)
+        self.assertTrue((self.root / "pdf-notes/references/a.md").exists())
+
+    def test_rm_refuses_file_named_by_skill_md_and_keeps_mode(self):
+        (self.root / "pdf-notes/scripts/x.py").chmod(0o755)
+        rc, out = self.sp("rm", "pdf-notes", "scripts/x.py")
+        self.assertEqual(rc, 2, out)
+        self.assertTrue(self.mode_ok("scripts/x.py"))
+
+    def test_rm_refuses_file_named_by_a_reference_or_another_skill(self):
+        self.sp("put", "pdf-notes", "references/a.md", stdin="detail\n")
+        self.sp("put", "pdf-notes", "references/b.md", stdin="Read `references/a.md`.\n")
+        rc, out = self.sp("rm", "pdf-notes", "references/a.md")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("references/b.md", out)
+        sk(self.root, "audio", DESC, {"references/n.md": "see ~/.agents/skills/pdf-notes/references/b.md\n"})
+        rc, out = self.sp("rm", "pdf-notes", "references/b.md")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("audio/references/n.md", out)
+
+    def test_rm_ignores_same_path_in_another_skill(self):
+        self.sp("put", "pdf-notes", "references/a.md", stdin="detail\n")
+        self.sp("put", "pdf-notes", "references/b.md", stdin="see ~/.agents/skills/other/references/a.md\n")
+        rc, out = self.sp("rm", "pdf-notes", "references/a.md")
+        self.assertEqual(rc, 0, out)
+
+    def test_rm_refuses_skill_md_missing_file_folder_and_escape(self):
+        for rel in ("SKILL.md", "references/none.md", "scripts", "../pdf-notes", "/etc/hosts"):
+            rc, _ = self.sp("rm", "pdf-notes", rel)
+            self.assertNotEqual(rc, 0, rel)
+        self.assertTrue((self.root / "pdf-notes/SKILL.md").exists())
+        self.assertTrue((self.root / "pdf-notes/scripts/x.py").exists())
+
+    def test_check_warns_about_empty_files(self):
+        (self.root / "pdf-notes/scripts/x.py").chmod(0o755)
+        (self.root / "pdf-notes/references").mkdir()
+        (self.root / "pdf-notes/references/e.md").write_text("")
+        _, out = self.sp("check", "pdf-notes")
+        self.assertIn("warn: references/e.md: empty file", out)
 
     def test_parallel_new_skill_same_name_has_one_winner(self):
         cmd = [str(NEW), "audio-tools", DESC, "--script", "a.py", "--root", str(self.root)]

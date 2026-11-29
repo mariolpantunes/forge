@@ -3,16 +3,18 @@
 # requires-python = ">=3.10"
 # dependencies = []
 # ///
-"""Find, write, check and merge skills safely when several agents work at once.
+"""Find, write, remove, check and merge skills safely when several agents work at once.
 
 Usage: skill.py [--root DIR] find "<what the skill does>"
        skill.py [--root DIR] show NAME                     (prints tree-sha for --base)
        skill.py [--root DIR] put NAME RELPATH [--from FILE] [--base SHA]   (content from stdin if no --from)
+       skill.py [--root DIR] rm NAME RELPATH [--base SHA]
        skill.py [--root DIR] check NAME
        skill.py [--root DIR] merge KEEP DROP [--apply]
 
 find: verdict extend NAME (a skill already covers it) or new.
 put: locked, atomic, refuses a stale --base, refuses content that is not generic or breaks the format.
+rm: locked, refuses a stale --base, SKILL.md and a file that is still mentioned or needed by the format.
 check: format and generic/reusable findings (personal paths, mail, IPs, user name, secrets) as errors.
 merge: dry run by default; --apply folds DROP into KEEP and moves DROP to <root>/../skill-archive.
 --root defaults to ~/.agents/skills.
@@ -69,12 +71,15 @@ def safe_target(skill, rel):
     return t
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, executable=False):
+    """Replace `path` with `data`. An existing file keeps its mode; a new one is executable if asked or if it is a script."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_bytes(data)
     if path.exists():
         tmp.chmod(path.stat().st_mode)
+    elif executable or (path.parent.name == "scripts" and path.suffix in {".py", ".sh"}):  # check requires it
+        tmp.chmod(tmp.stat().st_mode | 0o111)
     os.replace(tmp, path)
 
 
@@ -115,10 +120,22 @@ def cmd_show(a, root):
 def cmd_check(a, root):
     s = root / a.name
     errs = problems(s, root) if s.is_dir() else [f"no skill {a.name} in {root}"]
+    for f in sorted(s.rglob("*")) if s.is_dir() else []:
+        if f.is_file() and "__pycache__" not in f.parts and f.name != "__init__.py" and not f.stat().st_size:
+            print(f"warn: {f.relative_to(s)}: empty file")
     for e in errs:
         print(f"error: {e}")
     print(f"{'FAIL' if errs else 'ok'} {a.name}")
     return 1 if errs else 0
+
+
+def conflict(a, skill):
+    """True, after saying how to recover, when the skill changed since --base."""
+    if not a.base or a.base == tree_sha(skill):
+        return False
+    print(f"conflict: {a.name} changed since tree-sha {a.base} (now {tree_sha(skill)}).\n"
+          f"Run `skill.py show {a.name}`, read the new files, merge your change into them, {a.cmd} again with the new --base.")
+    return True
 
 
 def cmd_put(a, root):
@@ -127,14 +144,13 @@ def cmd_put(a, root):
         raise SystemExit(f"error: no skill {a.name}: scaffold it first with new_skill.py")
     target = safe_target(s, a.relpath)
     data = Path(a.src).read_bytes() if a.src else sys.stdin.buffer.read()
+    executable = bool(a.src and Path(a.src).stat().st_mode & 0o111)
     with locked(root, a.name):
-        if a.base and a.base != tree_sha(s):
-            print(f"conflict: {a.name} changed since tree-sha {a.base} (now {tree_sha(s)}).\n"
-                  f"Run `skill.py show {a.name}`, read the new files, merge your change into them, put again with the new --base.")
+        if conflict(a, s):
             return 3
         before = set(problems(s, root))
         old = target.read_bytes() if target.exists() else None
-        atomic_write(target, data)
+        atomic_write(target, data, executable)
         new = set(problems(s, root)) - before
         if new:
             if old is None:
@@ -146,6 +162,54 @@ def cmd_put(a, root):
                 print(f"  error: {e}")
             return 2
         print(f"wrote {a.name}/{a.relpath}\ntree-sha: {tree_sha(s)}")
+    return 0
+
+
+def mentions(root, skill, rel):
+    """Files that still point to `rel`: by relative path inside the skill, by `skills/<name>/<rel>` from any skill."""
+    full = rf"skills/{re.escape(skill.name)}/{re.escape(rel)}"
+    local = rf"(?:(?<![\w./-])(?:\./|\.\./)?{re.escape(rel)}|{full})"
+    found = []
+    for s in skill_dirs(root):
+        rx = re.compile((local if s.name == skill.name else full) + r"(?![\w/-]|\.\w)")
+        for f in sorted(s.rglob("*")):
+            if f.suffix in {".md", ".py", ".sh"} and f.is_file() and f != skill / rel and rx.search(f.read_text(errors="ignore")):
+                found.append(f"{s.name}/{f.relative_to(s)}")
+    return found
+
+
+def cmd_rm(a, root):
+    s = root / a.name
+    if not (s / "SKILL.md").exists():
+        raise SystemExit(f"error: no skill {a.name} in {root}")
+    rel = safe_target(s, a.relpath).relative_to(s.resolve()).as_posix()
+    target = s / rel
+    if rel == "SKILL.md":
+        raise SystemExit("error: SKILL.md cannot be removed")
+    with locked(root, a.name):
+        if conflict(a, s):
+            return 3
+        if (s / a.relpath).is_symlink() or not target.is_file():
+            raise SystemExit(f"error: {a.name}/{a.relpath} is not a regular file")
+        errs = [f"{m} still mentions {rel}" for m in mentions(root, s, rel)]
+        if not errs:
+            before = set(problems(s, root))
+            old, mode = target.read_bytes(), target.stat().st_mode
+            target.unlink()
+            errs = sorted(set(problems(s, root)) - before)
+            if errs:
+                atomic_write(target, old)
+                target.chmod(mode)
+        if errs:
+            print("refused, nothing removed:")
+            for e in errs:
+                print(f"  error: {e}")
+            return 2
+        parent = target.parent
+        while parent != s and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+        print(f"removed {a.name}/{rel}\ntree-sha: {tree_sha(s)}")
     return 0
 
 
@@ -187,7 +251,7 @@ def cmd_merge(a, root):
     with locked(root, first), locked(root, second):
         for kind, src, dst in plan:
             data = (body.strip() + "\n").encode() if kind == "body" else merged_bytes(drop / src, a.drop, a.keep)
-            atomic_write(keep / dst, data)
+            atomic_write(keep / dst, data, bool((drop / src).stat().st_mode & 0o111))
         arch = root.parent / "skill-archive"
         arch.mkdir(exist_ok=True)
         shutil.move(str(drop), arch / f"{drop.name}-{time.strftime('%Y%m%d-%H%M%S')}")
@@ -214,13 +278,17 @@ def main(log):
     p.add_argument("relpath")
     p.add_argument("--from", dest="src")
     p.add_argument("--base")
+    r = sub.add_parser("rm")
+    r.add_argument("name")
+    r.add_argument("relpath")
+    r.add_argument("--base")
     m = sub.add_parser("merge")
     m.add_argument("keep")
     m.add_argument("drop")
     m.add_argument("--apply", action="store_true")
     a = ap.parse_args()
     root = Path(a.root).expanduser()
-    return {"find": cmd_find, "show": cmd_show, "check": cmd_check, "put": cmd_put, "merge": cmd_merge}[a.cmd](a, root)
+    return {"find": cmd_find, "show": cmd_show, "check": cmd_check, "put": cmd_put, "rm": cmd_rm, "merge": cmd_merge}[a.cmd](a, root)
 
 
 if __name__ == "__main__":

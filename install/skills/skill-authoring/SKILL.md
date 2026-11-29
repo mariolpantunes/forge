@@ -20,9 +20,10 @@ Skills live in `~/.agents/skills/<name>/`. Command: `uv run ~/.agents/skills/ski
 3. `put` locks the skill, writes atomically and restores the old file if the result breaks the format or is not generic.
 4. `conflict:` means another agent changed the skill: run `show`, read the new files, merge your change into them, `put` again.
 5. Put scripts and references before the `SKILL.md` that mentions them.
-6. `SKILL.md`: frontmatter `name` (same as the folder) and `description` (what it does, when to use it, third person, under 300 chars).
-7. Body: numbered steps with exact commands, one action per step, under 60 lines. Long detail goes to `references/` with a line saying when to read it.
-8. Add a script only if a command sequence is fragile. Scripts go in `scripts/`, executable.
+6. Delete a file with `skill.py rm <name> <relpath> --base <tree-sha>`, after removing every mention of it. It locks, and refuses `SKILL.md` or a file still needed.
+7. `SKILL.md`: frontmatter `name` (same as the folder) and `description` (what it does, when to use it, third person, under 300 chars).
+8. Body: numbered steps with exact commands, one action per step, under 60 lines. Long detail goes to `references/` with a line saying when to read it.
+9. Add a script only if a command sequence is fragile. Scripts go in `scripts/`; `put` makes a new `.py` or `.sh` there executable.
 
 ## Generic and reusable
 
