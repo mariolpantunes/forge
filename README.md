@@ -2,7 +2,7 @@
 
 Foundations for Open Research Guidance and Expansion: one hints file and a small set of skills that make claude, goose and agy follow the same working rules.
 
-Current hints version: **h19** (`install/VERSION`).
+Current hints version: **h20** (`install/VERSION`).
 
 ## What is in the repo
 
@@ -43,6 +43,12 @@ What it does, per agent found on `PATH`:
 Claude Code writes the account-synced skills to `~/.claude/skills/synced/`, so with the folder link they land in `~/.agents/skills/synced/`. Goose reads `~/.claude/skills` by itself, so it lists them with or without the link; agy scans one level and does not. `validate_skills.py` and `--status` treat `synced/` as a container, not an error. Claude Code has no setting for another location (only `syncClaudeAiSkills: false`); requested upstream in anthropics/claude-code#16345 (native `~/.agents/skills`) and #101422 (location of synced skills).
 
 Existing files and folders are saved as `<name>.pre-forge-<timestamp>` and restored by `--uninstall` (which also removes the `~/.claude/skills` link). Skills and tests under `~/.agents` are kept on uninstall. `$HOME` is honoured, so a test run in a throwaway `HOME` touches nothing else.
+
+## Long jobs and local models
+
+A tool call that blocks while it waits for a job sends no request to the inference backend. A backend that unloads idle models can then drop the model and its KV cache, so the next turn processes the whole prompt again. The hints therefore ask for short polls, one per tool call, which hands control back to the model between checks. This costs some context per poll, and a model may not follow the rule.
+
+A setting that does not depend on the model: in [llama-swap](https://github.com/mostlygeek/llama-swap), `ttl: 0` on a model means it is never unloaded for inactivity. The per-model default, `-1`, uses `globalTTL`, whose default is `0`, so check both. The model then keeps its memory until it is swapped out or unloaded by hand.
 
 ## The hints in one paragraph
 
