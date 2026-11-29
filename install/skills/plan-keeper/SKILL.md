@@ -29,13 +29,21 @@ Command: `uv run ~/.agents/skills/plan-keeper/scripts/plan.py` (below: `plan.py`
 7. At the end of the task run `plan.py check [--plan P]`.
 8. If any output says `OVER CAP` or `verdict compact`, compact (below) before continuing.
 
+## Spec and issues
+
+1. When the plan links `SPEC.md`, read it before changing anything: its rules must not be violated.
+2. Change a spec only after the user agreed to the exact wording, then run `plan.py spec confirm`.
+3. Keep unresolved problems in `ISSUES.md`: `plan.py issues link` creates it. Remove an entry once its fix is checked.
+4. Read `references/spec-and-issues.md` before writing either file, and when `plan.py check` reports a problem in one.
+
 ## Compact (plan over 8k tokens)
 
 1. `plan.py archive --plan P`: a verbatim copy in `plan-archive/`; note the printed hash.
 2. Read the plan and write a draft to `/tmp/<project>/plan-draft.md`.
 3. Draft rules: at most 3 lines per entry; target 4k tokens; exactly these headings, in this order:
    `## Done`, `## Current`, `## Next`, `## Aborted`, `## Key knowledge`.
-4. Keep every output path and rerun command that is still live; keep open Next items and the Current state verbatim.
+4. Keep the `Spec:` and `Issues:` lines above the first heading unchanged.
+   Keep every output path and rerun command that is still live; keep open Next items and the Current state verbatim.
 5. Put each tested idea as one line in `### Tried` under Key knowledge: idea, result, evidence path (at most 40; older ones go to `notes/tried.md`).
 6. Move run lists, result tables and long findings to `notes/<topic>.md` and link them.
 7. `plan.py verify --plan P --new <draft>`: restore each missing path or command, or drop it on purpose.
@@ -46,6 +54,7 @@ Command: `uv run ~/.agents/skills/plan-keeper/scripts/plan.py` (below: `plan.py`
 ## Home plans
 
 - `plan.py prune` adopts old dated folders, merges concepts whose descriptions overlap, archives concepts idle for 14 days without Next items, and deletes archive items after 30 days.
+- A folder with open issues or a spec is not archived or deleted; two folders that both have records are not merged.
 - It runs without asking; merged and archived folders stay in `~/.agents/plans/.archive/` for 30 days.
 - Plans of other projects are linked from the router, never moved.
 
