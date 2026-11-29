@@ -36,6 +36,6 @@ for n in $(grep -ohE 'load_skill [a-z][a-z0-9-]+|\bbp-[a-z]+\b' ~/.agents/AGENTS
   [ -d "$SK/$n" ] || missing="$missing $n"
 done
 [ -z "$missing" ] && ok "hints and reminder name only installed skills" || bad "hints or reminder name skills that are not installed:$missing"
-grep -rq --exclude=validate_skills.py '\.agent\b' ~/.config/goose/.goosehints "$SK" && bad "stale ~/.agent reference" || ok "no stale ~/.agent reference"
+grep -rq --exclude=validate_skills.py --exclude-dir=__pycache__ '\.agent\b' ~/.config/goose/.goosehints "$SK" && bad "stale ~/.agent reference" || ok "no stale ~/.agent reference"
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
