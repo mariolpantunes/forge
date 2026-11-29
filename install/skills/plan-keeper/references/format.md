@@ -8,6 +8,8 @@ Read when a router row, a notes file or a limit is unclear.
 - Home: `~/.agents/plans/PLAN.md` (router), `~/.agents/plans/<id>/PLAN.md` (same layout as a project), `~/.agents/plans/.archive/` (merged and idle concepts, deleted after 30 days).
 - Folder names are random 8-hex ids: the name carries no meaning, the description in the router does.
 
+- `SPEC.md` (projects) and `ISSUES.md` are optional, beside the plan; formats in `references/spec-and-issues.md`.
+
 ## Router row
 
 `- description | plan path | touched: YYYY-MM-DD`
@@ -31,5 +33,6 @@ Read when a router row, a notes file or a limit is unclear.
 
 ## Exit codes
 
-- `replace`: 0 done, 1 refused (missing section or over the cap), 3 the plan changed since `archive`.
-- `verify`: 1 on a missing section or over the cap; missing paths only warn.
+- `check`: 1 on a problem in `SPEC.md` or `ISSUES.md`; the size verdict does not change the exit code.
+- `replace`: 0 done, 1 refused (missing section, a dropped or changed link line, or over the cap), 3 the plan changed since `archive`.
+- `verify`: 1 on a missing section, a dropped or changed link line, or over the cap; missing paths only warn.
