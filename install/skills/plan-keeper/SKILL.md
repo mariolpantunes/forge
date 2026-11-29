@@ -38,12 +38,11 @@ Command: `uv run ~/.agents/skills/plan-keeper/scripts/plan.py` (below: `plan.py`
 
 ## Compact (plan over 8k tokens)
 
-1. `plan.py archive --plan P`: a verbatim copy in `plan-archive/`; note the printed hash.
+1. `plan.py archive --plan P`: a verbatim copy in `plan-archive/` (the newest 3 are kept); note the printed hash.
 2. Read the plan and write a draft to `/tmp/<project>/plan-draft.md`.
 3. Draft rules: at most 3 lines per entry; target 4k tokens; exactly these headings, in this order:
    `## Done`, `## Current`, `## Next`, `## Aborted`, `## Key knowledge`.
-4. Keep the `Spec:` and `Issues:` lines above the first heading unchanged.
-   Keep every output path and rerun command that is still live; keep open Next items and the Current state verbatim.
+4. Keep the `Spec:` and `Issues:` lines above the first heading unchanged. Keep every output path and rerun command that is still live; keep open Next items and the Current state verbatim.
 5. Put each tested idea as one line in `### Tried` under Key knowledge: idea, result, evidence path (at most 40; older ones go to `notes/tried.md`).
 6. Move run lists, result tables and long findings to `notes/<topic>.md` and link them.
 7. `plan.py verify --plan P --new <draft>`: restore each missing path or command, or drop it on purpose.
@@ -59,6 +58,7 @@ Command: `uv run ~/.agents/skills/plan-keeper/scripts/plan.py` (below: `plan.py`
 - Plans of other projects are linked from the router, never moved.
 
 Notes:
+- Beside the plan: no logs or scratch (use `/tmp/<project>`), helpers only while the plan names them, unlinked notes deleted only if the user agrees.
 - The first `add` in a git project also writes `.agents/` to its `.gitignore`: say so in the final report.
 - Plans, descriptions and notes are English even when the chat is not: translate the task before `find` and `init`.
 - Write nothing to `~/.agents/PLAN.md`; the home plan is `~/.agents/plans/PLAN.md`.

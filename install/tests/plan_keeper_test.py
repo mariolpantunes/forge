@@ -1,4 +1,5 @@
 """Tests for plan-keeper plan.py in a throwaway HOME. Usage: python3 -m unittest plan_keeper_test.py"""
+import fcntl
 import os
 import subprocess
 import sys
@@ -193,6 +194,104 @@ SPEC = ("# SPEC: demo\nNext id: S-2\n\n## S-1 Raw data is read only\n- Rule: cod
         "- Why: results must be reproducible\n- Check: `touch {marker}`\n- Confirmed: 2026-01-02\n")
 ISSUE = ("\n## I-1 Loader drops a row\n- Type: bug\n- Status: open\n- Opened: 2026-01-02\n"
          "- Problem: the last row is lost\n- Next: add a failing test\n")
+
+
+class Housekeeping(Base):
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "p"
+        self.proj.mkdir()
+        self.dir = self.proj / ".agents"
+        self.plan = self.dir / "PLAN.md"
+        self.run_plan("add", "Done", "started", cwd=self.proj)
+        self.locks = self.home / ".agents" / ".locks"
+
+    def copies(self):
+        return sorted((self.dir / "plan-archive").glob("PLAN-*.md"))
+
+    def test_no_lock_file_beside_plans(self):
+        self.new_concept("sort the seed catalogue by family")
+        self.assertEqual(list(self.home.rglob("PLAN.md.lock")), [])
+        self.assertTrue(list(self.locks.glob("*-PLAN.md.lock")))
+
+    def test_aliases_of_a_plan_share_one_lock(self):
+        self.run_plan("add", "--plan", str(self.proj), "Done", "links the project in the router")
+        before = set(self.locks.iterdir())
+        alias = self.home / "alias"
+        alias.symlink_to(self.proj)
+        self.run_plan("add", "--plan", str(alias), "Done", "through a symlink")
+        upper = self.home / "P"
+        if upper.exists():  # case-insensitive disk
+            self.run_plan("add", "--plan", str(upper), "Done", "through another spelling")
+        self.assertEqual({f.name for f in self.locks.iterdir()} - {f.name for f in before}, set())
+
+    def test_add_waits_for_the_central_lock(self):
+        lock = self.locks / f"{self.dir.stat().st_dev}-{self.dir.stat().st_ino}-PLAN.md.lock"
+        self.assertTrue(lock.is_file())
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, str(SCRIPT), "add", "Done", "waited"], cwd=self.proj,
+                                 env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.wait(timeout=1)
+            self.assertNotIn("waited", self.plan.read_text())
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assertIn("waited", self.plan.read_text())
+
+    def test_check_removes_only_an_idle_empty_legacy_lock(self):
+        old = self.dir / "PLAN.md.lock"
+        old.write_text("")
+        with open(old, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.run_plan("check", cwd=self.proj)
+            self.assertTrue(old.exists(), "held by another process")
+        self.assertIn("unused lock file", self.run_plan("check", cwd=self.proj))
+        self.assertFalse(old.exists())
+        old.write_text("something\n")
+        self.run_plan("check", cwd=self.proj)
+        self.assertTrue(old.exists(), "not empty")
+
+    def test_only_the_newest_three_copies_stay(self):
+        for i in range(5):
+            self.run_plan("add", "Done", f"step {i}", cwd=self.proj)
+            self.run_plan("archive", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 3)
+        self.assertIn("step 4", self.copies()[-1].read_text())
+        self.assertIn("step 2", self.copies()[0].read_text())
+
+    def test_retry_on_unchanged_plan_reuses_the_copy(self):
+        for _ in range(4):
+            self.run_plan("archive", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 1)
+
+    def test_check_trims_copies_left_by_older_versions(self):
+        arch = self.dir / "plan-archive"
+        arch.mkdir()
+        for i in range(6):
+            (arch / f"PLAN-2026010{i}-000000.md").write_text(str(i))
+        self.assertIn("removed 3 archived copies", self.run_plan("check", cwd=self.proj))
+        self.assertEqual([f.read_text() for f in self.copies()], ["3", "4", "5"])
+
+    def test_copy_of_a_long_idle_plan_does_not_expire_at_once(self):
+        old = time.time() - 40 * 86400
+        os.utime(self.plan, (old, old))
+        self.run_plan("archive", cwd=self.proj)
+        self.run_plan("check", cwd=self.proj)
+        self.assertEqual(len(self.copies()), 1)
+
+    def test_unlinked_notes_are_listed_and_kept(self):
+        notes = self.dir / "notes"
+        self.run_plan("add", "Done", "a long finding\n" + "detail\n" * 5, cwd=self.proj)  # linked by the script
+        for name, text in (("topic.md", "see more.md\n"), ("more.md", "x\n"), ("tried.md", "see `notes/old.md`\n"),
+                           ("old.md", "x\n"), ("orphan.md", "see island.md\n"), ("island.md", "x\n"),
+                           ("a.md", "x\n")):
+            (notes / name).write_text(text)
+        self.run_plan("add", "Key", "details in notes/topic.md and notes/data.md", cwd=self.proj)
+        out = self.run_plan("check", cwd=self.proj)
+        self.assertIn("unlinked notes: 3", out)
+        listed = {ln.strip() for ln in out.splitlines() if ln.startswith("    notes/")}
+        self.assertEqual(listed, {"notes/a.md", "notes/island.md", "notes/orphan.md"})
+        self.assertEqual(len(list(notes.iterdir())), 8)
 
 
 class Records(Base):

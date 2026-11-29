@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from lib import records
+from lib import housekeeping, records
 
 CAP_TOKENS = 8000  # compact above this
 TARGET_TOKENS = 4000  # compact down to this
@@ -30,6 +30,8 @@ ENTRY_LINES = 3
 ENTRY_BYTES = 400
 LEDGER_LINES = 40
 ARCHIVE_DAYS = 30  # safety copies and archived concepts expire
+KEEP_COPIES = 3  # newest safety copies kept per plan
+LISTED_NOTES = 10  # unlinked notes printed by check
 IDLE_DAYS = 14  # a home concept untouched this long, with no Next items, is archived
 SECTIONS = ["Done", "Current", "Next", "Aborted", "Key knowledge"]
 STOP = set(
@@ -80,7 +82,9 @@ def sha(path: Path) -> str:
 @contextmanager
 def locked(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_name(path.name + ".lock"), "a") as f:
+    locks = home_dir() / ".agents" / ".locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with open(housekeeping.lock_file(locks, path), "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -456,11 +460,21 @@ def cmd_check(a) -> int:
         gone = expire(p)
         if gone:
             print(f"  expired {gone} archived copies older than {ARCHIVE_DAYS} days")
+        extra = housekeeping.trim_copies(p.parent / "plan-archive", KEEP_COPIES)
+        if extra:
+            print(f"  removed {extra} archived copies beyond the newest {KEEP_COPIES}")
+        if housekeeping.drop_legacy_lock(p):
+            print("  removed the unused lock file of an older version")
         if p.resolve() != (plans_dir() / "PLAN.md").resolve():
             errs = records.problems(p, text, p.resolve().is_relative_to(plans_dir()))
             for e in errs:
                 print(f"  error: {e}")
             failed = failed or bool(errs)
+            unlinked = housekeeping.unlinked_notes(p.parent)
+            if unlinked:
+                print(f"  unlinked notes: {len(unlinked)} (link them, or delete only after the user agrees)")
+                for name in unlinked[:LISTED_NOTES]:
+                    print(f"    {name}")
     return 1 if failed else 0
 
 
@@ -470,8 +484,14 @@ def cmd_archive(a) -> int:
         sys.exit(f"error: {short(plan)} does not exist")
     arch = plan.parent / "plan-archive"
     arch.mkdir(exist_ok=True)
-    dest = arch / f"PLAN-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
-    shutil.copy2(plan, dest)
+    copies = sorted(arch.glob("PLAN-*.md"))
+    if copies and sha(copies[-1]) == sha(plan):  # a retry must not push older versions out
+        dest = copies[-1]
+        os.utime(dest)
+    else:
+        dest = arch / f"PLAN-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.md"
+        shutil.copyfile(plan, dest)  # a fresh time stamp: the copy expires from now, not from the plan's last edit
+        housekeeping.trim_copies(arch, KEEP_COPIES)
     print(f"archive: {short(dest)}")
     print(f"hash: {sha(plan)}")
     print("next: write the compact plan to a scratch file, then `plan.py verify` and `plan.py replace`")
