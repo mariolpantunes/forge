@@ -28,8 +28,11 @@
 - After every stage update PLAN.md with the output paths, exact rerun commands, decisions and next step.
 - When the task ends, update PLAN.md.
 - Research, plan, then implement.
-- Start long jobs (training, reruns) with output to a log file.
+- Start long jobs (training, reruns) in the background with output to a log file.
 - Poll a long job until it ends.
+- Check the job once per poll, each poll in its own tool call.
+- Wait at most 60 s inside a polling call.
+- Never put a waiting loop around a poll inside one tool call.
 - Use the result of a long job before finishing.
 - Never end the session while a job is still running: it is killed on exit.
 - Act in the same turn: never end a turn by announcing the next step.
